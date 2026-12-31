@@ -1,0 +1,39 @@
+[package]
+title = "Isaac Sim Multi-Sensor (Low-Visuals Performance Profile)"
+description = "Isaac Sim base app with the non-visual multi-sensor suites enabled and RTX visuals tuned down"
+version = "0.1.0"
+keywords = ["experience", "app", "usd", "isaacsim", "sensors"] # That makes it browsable in UI with "experience" filter
+
+[dependencies]
+"isaacsim.exp.base" = {}
+"isaacsim.sensors.experimental.acoustic" = {}
+"isaacsim.sensors.experimental.env_hazmat" = {}
+"isaacsim.sensors.experimental.multiphysics_core" = {}
+"isaacsim.sensors.experimental.rf_nav" = {}
+"isaacsim.sensors.experimental.spectral_thermal" = {}
+
+[settings]
+# Tune down RTX visuals to maximize GPU headroom for the Warp sensor kernels
+rtx.rendermode = "RayTracedLighting"
+rtx.pathtracing.enabled = false
+rtx.reflections.enabled = false
+rtx.translucency.enabled = false
+rtx.indirectDiffuse.enabled = false
+rtx.directLighting.sampledLighting.enabled = false
+rtx.post.aa.op = 0
+rtx.post.dlss.execMode = 0
+app.renderer.resolution.width = 640
+app.renderer.resolution.height = 360
+
+[settings.app]
+name = "Isaac-Sim Multi-Sensor"
+version = "0.1.0"
+
+[settings.app.exts.folders]
+'++' = [
+    "${app}",
+    "${app}/../exts",
+    "${app}/../extscache",
+    "${app}/../extsUser",
+    "${app}/../extsDeprecated",
+]
