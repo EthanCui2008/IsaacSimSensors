@@ -212,3 +212,25 @@ Behaviours that are intended, not bugs:
 4. The app starts without errors from the new extensions.
 5. A short report to the user: the GPU model, the measured step time, what was changed and why, and anything
    still failing. Phases 2-5 (acoustic, RF/navigation, hazmat, ROS bridges) start only after that, on request.
+
+## 10. Runpod Pod Spec & Live Video-Out Portal (`8080/http` + `8888/http`)
+
+The user's Runpod account is connected via MCP (`runpod`) with a prepaid balance and an existing free 100 GB global volume:
+
+- **Git fork & branch:** `https://github.com/EthanCui2008/IsaacSimSensors` (`multisensor-phase1`)
+- **Global volume:** `dusty_rose_bat` (`volumeId: "cmyaxsq5r000007if94fjf2iw"`), mounted at `/workspace` via `mounts.global`.
+  - **Important:** Do NOT pass `templateId` or `mounts.persistent` alongside `mounts.global` (`create-pod` rejects combining persistent + global with HTTP 400). Pass `image` directly instead.
+- **Image (verified from `list-public-templates` → `runpod-torch-v280`):**
+  `runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404`
+- **Pod config:** `disk: 60`, `gpu: { id: "<verified-in-stock-id>", count: 1, minCudaVersion: "12.8" }`, `ports: ["8888/http", "8080/http"]`, `startJupyter: true`.
+- **Keep `/workspace` under 100 GB free tier:** Keep `PM_PACKAGES_ROOT`, `PIP_CACHE_DIR`, and `/tmp` on the 60 GB container disk (`/root/.cache/...`), putting only the repo and `_build` on `/workspace`.
+- **Remote execution:** Use `exec-pod` to clone `multisensor-phase1` into `/workspace/IsaacSimSensors` and run Steps A–D directly.
+
+### Live Browser Video-Out Portal (`https://<podId>-8080.proxy.runpod.net`)
+Because Runpod Pods run inside containers without Docker-in-Docker (making raw UDP 47998 Isaac Sim WebRTC unreliable), expose **browser video out** over Runpod's built-in HTTPS proxy:
+
+1. **Port `8080/http` — Live Multi-Band Video Portal (`tools/multisensor_portal.py`):**
+   - Pure-Python HTTP server binding `0.0.0.0:8080` (stdlib `http.server` + `Pillow`/`numpy`) streaming a **live 2×2 MJPEG feed** (`LWIR Thermal` Inferno colormap + Kelvin readout, `NIR-940`, `SWIR-1550`, `RGB / NDVI`) straight from the Warp GPU transport loop (or Kit sensor frames) with live HTML controls (toggle UV-C / UV-A / NIR-940 / Solar lights, camera orbit, object temperature) and live `ms/step` FPS stats.
+   - Protect with a token (`PORTAL_TOKEN` env var checked on `?token=...`) since `*.proxy.runpod.net` endpoints are publicly reachable by default.
+   - Confirm `0.0.0.0:8080` is listening before handing back `https://<podId>-8080.proxy.runpod.net/?token=<token>`.
+2. **Port `8888/http` — JupyterLab (`https://<podId>-8888.proxy.runpod.net`):** Built into the PyTorch image for viewing saved `.png`/`.mp4` outputs and using a web terminal.

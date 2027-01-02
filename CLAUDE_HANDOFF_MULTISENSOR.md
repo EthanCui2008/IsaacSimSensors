@@ -328,3 +328,32 @@ cd _build\windows-x86_64\release
 
 ### Suggested Opening Prompt for Claude Code
 > Read `CLAUDE_HANDOFF_MULTISENSOR.md` and `AGENTS.md`. Start with **Phase 0** and **Phase 1** (`isaacsim.sensors.experimental.multiphysics_core` + `isaacsim.sensors.experimental.spectral_thermal` including multi-band lights and the 10-band Warp spectral/thermal transport engine). Build standalone Warp unit tests first so we can verify glass LWIR/UV-C blocking, NDVI vegetation, fluorescence, and GPU timing before running full Kit integration tests.
+
+---
+
+## 8. Runpod Cloud GPU & Live Browser Video-Out Portal
+
+Both Antigravity and Claude Code have the **Runpod MCP server** (`https://mcp.runpod.io/`) and Runpod skills installed.
+
+### Verified Runpod Target Config (Attach Existing Free 100 GB Global Volume)
+- **Repo / Branch:** `https://github.com/EthanCui2008/IsaacSimSensors` (`multisensor-phase1`)
+- **Existing Global Volume:** `dusty_rose_bat` (`id: cmyaxsq5r000007if94fjf2iw`) → mount at `/workspace` via `mounts.global` (**do NOT** pass `templateId` or `mounts.persistent` alongside `mounts.global`, or `create-pod` returns `400`).
+- **Base Image (from `list-public-templates` → `runpod-torch-v280`):** `runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404`
+- **GPU Constraint:** `minCudaVersion: "12.8"`, `count: 1`. Always confirm live stock/rate via `list-gpu-types` (`include: ["AVAILABILITY"]`, `product: ["POD"]`) before creating. Good targets: `NVIDIA RTX 4000 Ada Generation` (20 GB VRAM, 54 GB RAM, 16 vCPU), `NVIDIA RTX PRO 4500 Blackwell` (32 GB VRAM, 62 GB RAM, 28 vCPU), or `NVIDIA GeForce RTX 4090` (24 GB VRAM, 41 GB RAM).
+- **Container Disk:** `60` GB (keep `PM_PACKAGES_ROOT`, `PIP_CACHE_DIR`, and `/tmp` on container disk so `/workspace` stays well under the free 100 GB global volume cap).
+- **Exposed Ports:** `["8888/http", "8080/http"]` + `startJupyter: true` (add `"22/tcp"` + `startSsh: true` only after an SSH key is registered via `update-ssh-keys`).
+
+### Live Browser Video-Out Portal (`8080/http` → `https://<podId>-8080.proxy.runpod.net`)
+Runpod Pods are containers (no Docker-in-Docker and tricky UDP 47998 NAT for raw Isaac Sim WebRTC). Instead, serve a **lightweight HTTP video-out portal** on `0.0.0.0:8080` so the user can watch live sensor streams straight in Chrome over Runpod's built-in HTTPS proxy:
+
+1. **Add a standalone portal script** (e.g., `tools/multisensor_portal.py`, pure Python stdlib `http.server` + `Pillow`/`numpy` — zero heavy deps, works both standalone on Warp AND inside Kit):
+   - Binds `0.0.0.0:8080` (configurable via `PORTAL_PORT`).
+   - Protects access with a shared token env var `PORTAL_TOKEN` (`?token=...` or HTTP Basic Auth) because `*.proxy.runpod.net` URLs are public by default.
+   - Streams a **live MJPEG (`multipart/x-mixed-replace`) 2×2 multi-band viewport** at 15–30 FPS showing:
+     - **LWIR Thermal** (FLIR Inferno colormap + min/max/center Kelvin HUD)
+     - **NIR-940** (grayscale night-vision view)
+     - **SWIR-1550** (moisture/material view)
+     - **Visible RGB / NDVI** toggle
+   - Provides simple HTML controls on `/` to toggle **multi-band lights** (`UV-C`, `UV-A`, `NIR-940`, `Solar`), orbit/pan camera pose, and adjust target temperature in real time, plus live GPU step time (`ms/step`) overlay.
+2. **JupyterLab backup (`8888/http` → `https://<podId>-8888.proxy.runpod.net`):** Instant browser access to saved `.png` / `.mp4` renders and a web terminal.
+3. **Always verify the portal bound to `0.0.0.0:8080`** (via `stream-pod-logs` or `exec-pod`) before handing the `https://<podId>-8080.proxy.runpod.net/?token=...` URL to the user.
