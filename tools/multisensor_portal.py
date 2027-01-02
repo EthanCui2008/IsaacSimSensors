@@ -466,9 +466,7 @@ class MultiBandSimEngine:
             with self._lock:
                 state = dict(self._state)
                 if state["auto_orbit"]:
-                    yaw = (state["yaw_deg"] + 12.0 * min_period) % 360.0
-                    if yaw > 180.0:
-                        yaw -= 360.0
+                    yaw = 48.0 * math.sin(sim_t * 0.35)
                     self._state["yaw_deg"] = yaw
                     state["yaw_deg"] = yaw
 
