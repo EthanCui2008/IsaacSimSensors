@@ -228,12 +228,13 @@ class MultiBandSimEngine:
             "uva": True,
             "uvc": True,
             "ir_cut": False,
+            "heat_diffusion": True,
             "view_mode": "rgb",  # "rgb" | "ndvi"
             "auto_orbit": True,
             "yaw_deg": 0.0,
             "pitch_deg": -18.0,
             "distance_m": 6.5,
-            "target_temp_k": 345.0,
+            "target_temp_k": 385.0,
         }
 
         # Telemetry
@@ -245,9 +246,11 @@ class MultiBandSimEngine:
             "t_min_k": 293.15,
             "t_max_k": 293.15,
             "t_center_k": 293.15,
+            "t_glass_k": 295.0,
             "uvc_w_m2": 0.0,
             "frame_count": 0,
         }
+        self._reset_heat_flag = False
         self._latest_jpeg: bytes = b""
         self._frame_cond = threading.Condition()
 
@@ -269,21 +272,49 @@ class MultiBandSimEngine:
 
         # Ground + material zones
         self.cache.add_mesh_raw(*_create_quad((0.0, 0.0, 0.0), (20.0, 20.0)), "dirt", temperature_k=291.0, name="ground")
-        self.cache.add_mesh_raw(*_create_quad((-1.8, -1.5, 0.01), (3.2, 2.6)), "leaf_grass", temperature_k=292.0, name="live_grass")
-        self.cache.add_mesh_raw(*_create_quad((1.8, -1.5, 0.01), (3.2, 2.6)), "dead_leaf_grass", temperature_k=294.0, name="dead_grass")
-        self.cache.add_mesh_raw(*_create_quad((0.0, 1.8, 0.015), (3.6, 2.2)), "water", temperature_k=287.0, name="water_pool")
+        # Subdivided thermal floor tiles (12x12 = 144 tiles) driven by HeatDiffusionGrid for live thermal halo & footprints
+        self._grid_nx, self._grid_ny, self._grid_nz = 16, 16, 6
+        self._grid_cell_m = 0.45
+        self._grid_origin = (-3.6, -3.2, 0.0)
+        self._tile_objs: list[tuple[int, int, int, float]] = []
+        for ix in range(self._grid_nx):
+            for iy in range(self._grid_ny):
+                tx = self._grid_origin[0] + (ix + 0.5) * self._grid_cell_m
+                ty = self._grid_origin[1] + (iy + 0.5) * self._grid_cell_m
+                # Assign material matching the underlying scene zone so RGB/NDVI/SWIR stay realistic
+                if -3.4 <= tx <= -0.2 and -2.8 <= ty <= -0.2:
+                    mat, base_t = "leaf_grass", 292.0
+                elif 0.2 <= tx <= 3.4 and -2.8 <= ty <= -0.2:
+                    mat, base_t = "dead_leaf_grass", 294.0
+                elif -1.8 <= tx <= 1.8 and 0.7 <= ty <= 2.9:
+                    mat, base_t = "water", 287.0
+                else:
+                    mat, base_t = "dirt", 291.0
+                oid = self.cache.add_mesh_raw(
+                    *_create_quad((tx, ty, 0.012), (self._grid_cell_m * 0.995, self._grid_cell_m * 0.995)),
+                    mat,
+                    temperature_k=base_t,
+                    name=f"tile_{ix}_{iy}",
+                )
+                self._tile_objs.append((oid, ix, iy, base_t))
 
         # Concrete back wall + low-emissivity aluminum reflector panel (thermal mirror!)
-        self.cache.add_mesh_raw(*_create_box((8.0, 0.25, 3.0), (0.0, 3.6, 1.5)), "concrete", temperature_k=293.0, name="back_wall")
-        self.cache.add_mesh_raw(*_create_box((2.2, 0.08, 1.8), (2.2, 3.4, 1.1)), "aluminum", temperature_k=294.0, name="aluminum_mirror")
+        self.back_wall_obj = self.cache.add_mesh_raw(
+            *_create_box((8.0, 0.25, 3.0), (0.0, 3.6, 1.5)), "concrete", temperature_k=293.0, name="back_wall"
+        )
+        self.mirror_obj = self.cache.add_mesh_raw(
+            *_create_box((2.2, 0.08, 1.8), (2.2, 3.4, 1.1)), "aluminum", temperature_k=294.0, name="aluminum_mirror"
+        )
 
         # Clear glass pane (transparent in VIS/NIR/SWIR, blocks LWIR & UV-C!)
-        self.cache.add_mesh_raw(*_create_box((2.0, 0.05, 1.6), (-1.4, -0.1, 0.9)), "clear_glass", temperature_k=295.0, name="glass_pane")
+        self.glass_obj = self.cache.add_mesh_raw(
+            *_create_box((2.0, 0.05, 1.6), (-1.4, -0.1, 0.9)), "clear_glass", temperature_k=295.0, name="glass_pane"
+        )
 
         # Fluorescent sign box (glows bright green under UV-A blacklight!)
         self.cache.add_mesh_raw(*_create_box((1.0, 0.25, 1.0), (-2.6, 1.8, 0.65)), fluor_mat, temperature_k=293.0, name="fluor_box")
 
-        # Dynamic hot target behind glass/orbiting + warm human-like figure
+        # Dynamic hot target behind glass + warm human-like figure
         self.hot_obj = self.cache.add_mesh_raw(
             *_create_box((0.7, 0.7, 0.9)),
             "iron",
@@ -300,6 +331,47 @@ class MultiBandSimEngine:
             position=[1.3, 0.4, 0.85],
             name="person",
         )
+
+        # Basic live heat diffusion:
+        # 1) 3D Warp HeatDiffusionGrid drives floor thermal halo & moving person footprints
+        self.heat_grid = st.HeatDiffusionGrid(
+            origin=self._grid_origin,
+            cell_size_m=self._grid_cell_m,
+            resolution=(self._grid_nx, self._grid_ny, self._grid_nz),
+            diffusivity_m2_per_s=0.06,  # Effective convective+conductive spread visible in real time
+            ambient_temperature_k=291.0,
+            device=self.cache.device,
+        )
+        self._heat_source_np = np.zeros((self._grid_nx, self._grid_ny, self._grid_nz), dtype=np.float32)
+
+        # 2) LumpedThermalSolver couples hot_reactor -> nearby glass_pane & back_wall
+        self.thermal_net = st.LumpedThermalSolver(ambient_temperature_k=292.0)
+        self._node_reactor = self.thermal_net.add_node(
+            self.hot_obj,
+            heat_capacity_j_per_k=250.0,
+            convection_w_per_k=8.0,
+            radiative_area_m2=2.5,
+            emissivity=0.75,
+            temperature_k=self._state["target_temp_k"],
+        )
+        self._node_glass = self.thermal_net.add_node(
+            self.glass_obj,
+            heat_capacity_j_per_k=140.0,
+            convection_w_per_k=12.0,
+            radiative_area_m2=3.2,
+            emissivity=0.92,
+            temperature_k=295.0,
+        )
+        self._node_wall = self.thermal_net.add_node(
+            self.back_wall_obj,
+            heat_capacity_j_per_k=600.0,
+            convection_w_per_k=18.0,
+            radiative_area_m2=12.0,
+            emissivity=0.90,
+            temperature_k=293.0,
+        )
+        self.thermal_net.add_link(self._node_reactor, self._node_glass, conductance_w_per_k=14.0)
+        self.thermal_net.add_link(self._node_reactor, self._node_wall, conductance_w_per_k=10.0)
 
         # Multi-band lights
         self._light_specs = {
@@ -353,9 +425,11 @@ class MultiBandSimEngine:
 
     def update_state(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            for key in ("solar", "nir940", "swir1550", "uva", "uvc", "ir_cut", "auto_orbit"):
+            for key in ("solar", "nir940", "swir1550", "uva", "uvc", "ir_cut", "heat_diffusion", "auto_orbit"):
                 if key in patch:
                     self._state[key] = bool(patch[key])
+            if patch.get("reset_heat"):
+                self._reset_heat_flag = True
             if "view_mode" in patch and patch["view_mode"] in ("rgb", "ndvi"):
                 self._state["view_mode"] = str(patch["view_mode"])
             if "yaw_deg" in patch:
@@ -470,16 +544,58 @@ class MultiBandSimEngine:
                     self._state["yaw_deg"] = yaw
                     state["yaw_deg"] = yaw
 
-            # Update lights & target temperature
+            # Update lights
             for name, lid in self._light_ids.items():
                 power = self._light_specs[name].band_power if state[name] else zeros
                 self.cache.set_light_power(lid, power)
-            self.cache.set_object_temperature(self.hot_obj, state["target_temp_k"])
 
-            # Gently animate moving person & hot target
+            # Gently animate moving person
             px = 1.3 + 0.55 * math.sin(sim_t * 0.8)
             py = 0.4 + 0.45 * math.cos(sim_t * 0.8)
             self.cache.set_object_pose(self.person_obj, [px, py, 0.85], [1.0, 0.0, 0.0, 0.0])
+
+            # Step basic heat diffusion (HeatDiffusionGrid floor halo + LumpedThermalSolver glass/wall warming)
+            with self._lock:
+                do_reset = self._reset_heat_flag
+                self._reset_heat_flag = False
+            if do_reset:
+                self.heat_grid.set_temperature(
+                    np.full((self._grid_nx, self._grid_ny, self._grid_nz), 291.0, dtype=np.float32)
+                )
+                self.thermal_net.set_temperature(self._node_glass, 295.0)
+                self.thermal_net.set_temperature(self._node_wall, 293.0)
+
+            if state["heat_diffusion"]:
+                # Clamp reactor node to user target temp & advance coupled glass/wall network
+                self.thermal_net.set_temperature(self._node_reactor, state["target_temp_k"])
+                net_temps = self.thermal_net.step(self.cache, 0.25)
+                self.cache.set_object_temperature(self.hot_obj, state["target_temp_k"])
+                glass_temp_k = float(net_temps[self._node_glass])
+
+                # Inject heat source at reactor (-1.4, 1.2) and moving person (px, py) into 3D diffusion grid
+                self._heat_source_np.fill(0.0)
+                rx, ry, _ = self.heat_grid.compute_cell_index([-1.4, 1.2, 0.1])
+                reactor_delta = max(0.0, state["target_temp_k"] - 291.0)
+                self._heat_source_np[max(0, rx - 1) : rx + 2, max(0, ry - 1) : ry + 2, 0:2] = reactor_delta * 0.35
+                p_ix, p_iy, _ = self.heat_grid.compute_cell_index([px, py, 0.1])
+                self._heat_source_np[p_ix, p_iy, 0] += 8.0
+                self.heat_grid.set_source(self._heat_source_np)
+                self.heat_grid.step(0.18)
+
+                # Read grid once: mild ambient relaxation prevents unbounded heating under constant source
+                grid_full = 291.0 + 0.985 * (self.heat_grid.temperature - 291.0)
+                self.heat_grid.set_temperature(grid_full)
+                grid_slice = grid_full[:, :, 0]
+                for oid, ix, iy, base_t in self._tile_objs:
+                    delta_t = float(grid_slice[ix, iy]) - 291.0
+                    self.cache.set_object_temperature(oid, min(base_t + delta_t, state["target_temp_k"]))
+            else:
+                self.cache.set_object_temperature(self.hot_obj, state["target_temp_k"])
+                self.cache.set_object_temperature(self.glass_obj, 295.0)
+                self.cache.set_object_temperature(self.back_wall_obj, 293.0)
+                glass_temp_k = 295.0
+                for oid, _ix, _iy, base_t in self._tile_objs:
+                    self.cache.set_object_temperature(oid, base_t)
 
             # Camera rig orbit
             yaw_rad = math.radians(state["yaw_deg"])
@@ -531,6 +647,7 @@ class MultiBandSimEngine:
                         "t_min_k": round(t_min, 2),
                         "t_max_k": round(t_max, 2),
                         "t_center_k": round(t_center, 2),
+                        "t_glass_k": round(glass_temp_k, 2),
                         "uvc_w_m2": round(uvc_val, 4),
                         "frame_count": frame_num,
                     }
@@ -600,14 +717,16 @@ INDEX_HTML = """<!doctype html>
       </div>
     </div>
     <div class="section">
-      <h2>Viewport &amp; Camera</h2>
+      <h2>Viewport &amp; Thermal Physics</h2>
       <div class="grid-btns" style="margin-bottom:10px;">
         <button class="toggle" id="btn-mode">Mode: RGB</button>
         <button class="toggle" data-key="auto_orbit">Auto-Orbit</button>
+        <button class="toggle" data-key="heat_diffusion">Heat Diffusion</button>
+        <button class="toggle" id="btn-reset-heat">Reset Heat</button>
       </div>
       <div class="slider-row">
-        <div class="lbl"><span>Hot Target Temp</span><strong id="val-temp">345 K</strong></div>
-        <input type="range" id="sl-temp" min="280" max="520" step="1" value="345" />
+        <div class="lbl"><span>Hot Target Temp</span><strong id="val-temp">385 K</strong></div>
+        <input type="range" id="sl-temp" min="280" max="520" step="1" value="385" />
       </div>
       <div class="slider-row">
         <div class="lbl"><span>Camera Yaw</span><strong id="val-yaw">0°</strong></div>
@@ -629,8 +748,8 @@ INDEX_HTML = """<!doctype html>
         <div class="stat"><span>Stream FPS</span><strong id="st-fps">--</strong></div>
         <div class="stat"><span>LWIR Center</span><strong id="st-ctr">--</strong></div>
         <div class="stat"><span>LWIR Range</span><strong id="st-rng">--</strong></div>
+        <div class="stat"><span>Glass Pane T</span><strong id="st-glass">--</strong></div>
         <div class="stat"><span>UV-C Sensor</span><strong id="st-uvc">--</strong></div>
-        <div class="stat"><span>Scene Tris</span><strong id="st-tri">--</strong></div>
       </div>
     </div>
     <div class="note">
@@ -693,6 +812,10 @@ document.getElementById("btn-mode").addEventListener("click", () => {
   postControl({view_mode: curState.view_mode === "ndvi" ? "rgb" : "ndvi"});
 });
 
+document.getElementById("btn-reset-heat").addEventListener("click", () => {
+  postControl({reset_heat: true});
+});
+
 document.getElementById("sl-temp").addEventListener("input", e => postControl({target_temp_k: Number(e.target.value)}));
 document.getElementById("sl-yaw").addEventListener("input", e => postControl({auto_orbit: false, yaw_deg: Number(e.target.value)}));
 document.getElementById("sl-pitch").addEventListener("input", e => postControl({pitch_deg: Number(e.target.value)}));
@@ -711,8 +834,8 @@ async function poll() {
     document.getElementById("st-fps").textContent = t.fps.toFixed(1) + " FPS";
     document.getElementById("st-ctr").textContent = t.t_center_k.toFixed(1) + " K";
     document.getElementById("st-rng").textContent = t.t_min_k.toFixed(0) + "-" + t.t_max_k.toFixed(0) + " K";
+    document.getElementById("st-glass").textContent = t.t_glass_k.toFixed(1) + " K";
     document.getElementById("st-uvc").textContent = t.uvc_w_m2.toFixed(4) + " W/m²";
-    document.getElementById("st-tri").textContent = String(t.triangles);
   } catch (err) {}
 }
 poll();

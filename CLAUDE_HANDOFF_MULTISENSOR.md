@@ -357,3 +357,46 @@ Runpod Pods are containers (no Docker-in-Docker and tricky UDP 47998 NAT for raw
    - Provides simple HTML controls on `/` to toggle **multi-band lights** (`UV-C`, `UV-A`, `NIR-940`, `Solar`), orbit/pan camera pose, and adjust target temperature in real time, plus live GPU step time (`ms/step`) overlay.
 2. **JupyterLab backup (`8888/http` → `https://<podId>-8888.proxy.runpod.net`):** Instant browser access to saved `.png` / `.mp4` renders and a web terminal.
 3. **Always verify the portal bound to `0.0.0.0:8080`** (via `stream-pod-logs` or `exec-pod`) before handing the `https://<podId>-8080.proxy.runpod.net/?token=...` URL to the user.
+
+---
+
+## 9. Next Handoff for Claude Code: Bug Fixes + Steps B–C (Kit Build & Integration Tests)
+
+### Current Verified State (Post Step A on RTX 4090)
+- **Branch:** `origin/multisensor-phase1` (`https://github.com/EthanCui2008/IsaacSimSensors`)
+- **Step A CUDA Results (`NVIDIA GeForce RTX 4090`, Warp `1.20.1`, CUDA `13.2`):**
+  - `isaacsim.sensors.experimental.multiphysics_core`: **40 / 40 PASSED**
+  - `isaacsim.sensors.experimental.spectral_thermal`: **38 / 39 PASSED** (all physics & acceptance tests passed)
+  - `test_warp_perf_benchmark.py`: **FAILED** — median **`1.742 ms`** vs `1.00 ms` CUDA budget (mean `1.742 ms`, min `1.711 ms`, 49,976 tris, 4 lights, 6 sensors).
+- **Live Portal:** `tools/multisensor_portal.py` verified on `0.0.0.0:8080` (`cuda:0`, 20 FPS, token-protected), with basic live heat diffusion (`LumpedThermalSolver` + `HeatDiffusionGrid` floor halo & footprints).
+- **Runpod Pod:** `3a5p4h4dn5x1jb` (`isaacsim-multisensor-4090`, `EU-RO-1`, global volume `dusty_rose_bat` / `cmyaxsq5r000007if94fjf2iw` at `/workspace`) was **STOPPED** to pause billing.
+
+### Required Fixes Before / Alongside Steps B–C
+1. **Fix `HeatDiffusionGrid.sample()` GPU→CPU full-grid copy bug** (`source/extensions/isaacsim.sensors.experimental.spectral_thermal/python/impl/thermal_dynamics.py`, line 331):
+   - Currently does `float(self._temperature.numpy()[self.compute_cell_index(position)])`, copying the entire `64³` (`1 MiB`) GPU array to CPU on every single-point thermistor read.
+   - **Fix:** Copy only the single target voxel (e.g., 1-element Warp slice/kernel or `wp.copy` into a 1-float staging buffer) — add a unit test confirming single-point sampling matches grid values without full-grid transfer.
+2. **Optimize Phase 1 CUDA Benchmark (`1.742 ms` → `< 1.00 ms`)**:
+   - Profile `test_warp_perf_benchmark.py` on CUDA before changing code (likely causes: per-sensor Python `wp.launch` overhead, `WarpSceneCache.sync()` Python light loop, or uncaptured kernel sequence — consider `wp.ScopedCapture` / CUDA graphs).
+   - **Do NOT loosen `BUDGET_MS = 1.0`.**
+3. **Heat Diffusion Future Backlog (do NOT block B–C on these):**
+   - Optional spatial `HeatDiffusionGrid` sampling at ray hit points in `spectral_transport.py` (for smooth thermal gradients across a single wall/floor mesh).
+   - Upward buoyancy advection (`u·∇T`) in `HeatDiffusionGrid` (share advection-diffusion kernel with Phase 4 gas plumes).
+   - Automatic object-to-object radiant & contact coupling in `LumpedThermalSolver`.
+
+### Steps B–C Execution Plan (Kit Build + Kit Integration Tests)
+1. **Start or provision a cloud GPU Pod** (always check live stock, quote hourly rate, set a `stopAt` cap, and get user go-ahead first):
+   - Either resume stopped Pod `3a5p4h4dn5x1jb` via `pod-action({"action": "start", "stopAt": "<UTC>"})` or deploy fresh per Section 8 (preferring `NVIDIA RTX 4000 Ada Generation` if back in stock, else `RTX PRO 4500` / `RTX 4090` / `L40S`).
+   - **Global volume git note:** `/workspace` is FUSE-backed and rejects `chmod` on `.git/config.lock`. Keep git metadata on the 60 GB container disk via `--separate-git-dir=/root/IsaacSimSensors.git`, and keep `PM_PACKAGES_ROOT`, `PIP_CACHE_DIR`, and `/tmp` on `/root/.cache/...`.
+2. **Step B — Build Isaac Sim with the 5 new extensions:**
+   - Install `build-essential git-lfs gcc-11 g++-11` and set `gcc-11`/`g++-11` via `update-alternatives` (GCC 11 is mandatory).
+   - Ask the user for explicit NVIDIA EULA acceptance before first `./build.sh --release --no-docker` (do not silently create `.eula_accepted`).
+   - Confirm `_build/linux-x86_64/release/exts` includes all 5 `isaacsim.sensors.experimental.*` extensions and `_build/linux-x86_64/release/tests/tests-isaacsim.sensors.experimental.{multiphysics_core,spectral_thermal}.sh` were generated.
+3. **Step C — Run & Fix Kit Integration Tests:**
+   - Run `./tests/tests-isaacsim.sensors.experimental.multiphysics_core.sh` and `./tests/tests-isaacsim.sensors.experimental.spectral_thermal.sh` from `_build/linux-x86_64/release`.
+   - Watch for the high-probability issues noted in `GEMINI_HANDOFF_MULTISENSOR.md` Section 6: Fabric/usdrt pose reads in `_MultiSensorStepManager._read_world_poses`, `SimulationManager` callback signatures, `impl/__init__.py` Kit-only imports, and test geometry/orientation assumptions.
+   - Verify no per-step USD attribute reads occur in the chosen pose backend.
+4. **Wrap-up:**
+   - Run `./format_code.sh`, commit and push verified fixes to `origin/multisensor-phase1`, **stop the Pod** (`pod-action: stop`) so GPU billing ends, and report: GPU model, new benchmark `ms/step`, both `tests-*.sh` pass counts, and every fix made.
+
+### Suggested Opening Prompt for Claude Code (Steps B–C)
+> Read `CLAUDE_HANDOFF_MULTISENSOR.md` (Section 9) and `GEMINI_HANDOFF_MULTISENSOR.md` (Sections 5–6). First fix the `HeatDiffusionGrid.sample()` full-grid copy bug in `thermal_dynamics.py` locally and verify the standalone Warp tests. Then help me resume/start a Runpod GPU pod (with a `stopAt` cap and my go-ahead on price + EULA), optimize the CUDA benchmark below `1.00 ms`, and execute **Steps B and C** (Isaac Sim build + Kit integration tests for `multiphysics_core` and `spectral_thermal`). Stop the pod when done.
